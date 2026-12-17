@@ -3,15 +3,22 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { Brain, Database, FolderKanban, GraduationCap, Zap } from "lucide-react";
-import StudyDeck from "@/components/StudyDeck";
+import StudyDeck, { type RatingOutcomePayload } from "@/components/StudyDeck";
 import ManageStudio from "@/components/ManageStudio";
-import type { Difficulty, Flashcard, Subject } from "@/types/flashcard";
+import type {
+  ArchivedFlashcard,
+  Difficulty,
+  Flashcard,
+  Subject,
+} from "@/types/flashcard";
 
 export default function FlashcardApp() {
   const [tab, setTab] = useState<"study" | "manage">("study");
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [cards, setCards] = useState<Flashcard[]>([]);
+  const [archivedCards, setArchivedCards] = useState<ArchivedFlashcard[]>([]);
   const [filePath, setFilePath] = useState("");
+  const [backupFilePath, setBackupFilePath] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -23,7 +30,9 @@ export default function FlashcardApp() {
       const data = await res.json();
       setSubjects(data.subjects ?? []);
       setCards(data.cards ?? []);
+      setArchivedCards(data.archivedCards ?? []);
       setFilePath(data.filePath ?? "");
+      setBackupFilePath(data.backupFilePath ?? "");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load data");
     } finally {
@@ -38,16 +47,36 @@ export default function FlashcardApp() {
   const handleRateCard = async (
     cardId: string,
     rating: Difficulty
-  ): Promise<Flashcard | null> => {
+  ): Promise<RatingOutcomePayload | null> => {
     const res = await fetch("/api/cards", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: cardId, rating }),
     });
     if (!res.ok) return null;
-    const { card } = (await res.json()) as { card: Flashcard };
-    setCards((prev) => prev.map((c) => (c.id === card.id ? card : c)));
-    return card;
+
+    const data = (await res.json()) as {
+      card: Flashcard;
+      archived?: boolean;
+      archivedCard?: ArchivedFlashcard;
+    };
+
+    if (data.archived && data.archivedCard) {
+      const archivedItem = data.archivedCard;
+      setCards((prev) => prev.filter((c) => c.id !== cardId));
+      setArchivedCards((prev) => [
+        archivedItem,
+        ...prev.filter((c) => c.id !== archivedItem.id),
+      ]);
+      return {
+        card: data.card,
+        archived: true,
+        archivedCard: archivedItem,
+      };
+    }
+
+    setCards((prev) => prev.map((c) => (c.id === data.card.id ? data.card : c)));
+    return { card: data.card, archived: false };
   };
 
   const handleCreateSubject = async (
@@ -135,6 +164,24 @@ export default function FlashcardApp() {
     setCards((prev) => prev.filter((c) => c.id !== id));
   };
 
+  const handleRestoreArchivedCard = async (id: string) => {
+    const res = await fetch("/api/backup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    if (!res.ok) return;
+    await loadStore();
+  };
+
+  const handleDeleteArchivedCard = async (id: string) => {
+    const res = await fetch(`/api/backup?id=${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) return;
+    setArchivedCards((prev) => prev.filter((c) => c.id !== id));
+  };
+
   return (
     <div className="min-h-screen flex flex-col">
       {/* Top Navbar */}
@@ -150,7 +197,7 @@ export default function FlashcardApp() {
               </h1>
               <p className="text-[11px] text-zinc-500 flex items-center gap-1">
                 <Database className="w-3 h-3 text-emerald-500/80" />
-                <span>Local JSON Spaced Repetition</span>
+                <span>Random Daily Practice • 50x Easy Auto-Backup</span>
               </p>
             </div>
           </div>
@@ -178,7 +225,10 @@ export default function FlashcardApp() {
               }`}
             >
               <FolderKanban className="w-3.5 h-3.5" />
-              <span>Manage ({cards.length})</span>
+              <span>
+                Manage ({cards.length}
+                {archivedCards.length > 0 ? ` • ${archivedCards.length} backed up` : ""})
+              </span>
             </button>
             <Link
               href="/add"
@@ -214,6 +264,7 @@ export default function FlashcardApp() {
           <StudyDeck
             subjects={subjects}
             cards={cards}
+            archivedCount={archivedCards.length}
             onRateCard={handleRateCard}
             onGoToManage={() => setTab("manage")}
           />
@@ -221,13 +272,17 @@ export default function FlashcardApp() {
           <ManageStudio
             subjects={subjects}
             cards={cards}
+            archivedCards={archivedCards}
             filePath={filePath}
+            backupFilePath={backupFilePath}
             onCreateSubject={handleCreateSubject}
             onRenameSubject={handleRenameSubject}
             onDeleteSubject={handleDeleteSubject}
             onCreateCard={handleCreateCard}
             onUpdateCard={handleUpdateCard}
             onDeleteCard={handleDeleteCard}
+            onRestoreArchivedCard={handleRestoreArchivedCard}
+            onDeleteArchivedCard={handleDeleteArchivedCard}
           />
         )}
       </main>

@@ -1,14 +1,24 @@
 import { NextResponse } from "next/server";
-import { DATA_FILE, readStore } from "@/lib/storage";
+import {
+  BACKUP_FILE,
+  DATA_FILE,
+  readBackupStore,
+  readStore,
+} from "@/lib/storage";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    const store = await readStore();
+    const [store, backup] = await Promise.all([
+      readStore(),
+      readBackupStore(),
+    ]);
     return NextResponse.json({
       ...store,
+      archivedCards: backup.archivedCards,
       filePath: DATA_FILE,
+      backupFilePath: BACKUP_FILE,
     });
   } catch (err) {
     console.error("Failed to read flashcard store:", err);

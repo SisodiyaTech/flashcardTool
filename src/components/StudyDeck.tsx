@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
+  Archive,
   Brain,
   CheckCircle2,
   Eye,
@@ -10,53 +11,52 @@ import {
   Layers,
   Plus,
   RotateCcw,
+  Shuffle,
   Sparkles,
+  X,
   Zap,
 } from "lucide-react";
-import type { Difficulty, Flashcard, Subject } from "@/types/flashcard";
+import {
+  EASY_ARCHIVE_THRESHOLD,
+  type ArchivedFlashcard,
+  type Difficulty,
+  type Flashcard,
+  type Subject,
+} from "@/types/flashcard";
+
+export interface RatingOutcomePayload {
+  card: Flashcard;
+  archived: boolean;
+  archivedCard?: ArchivedFlashcard;
+}
 
 interface StudyDeckProps {
   subjects: Subject[];
   cards: Flashcard[];
-  onRateCard: (cardId: string, rating: Difficulty) => Promise<Flashcard | null>;
+  archivedCount: number;
+  onRateCard: (
+    cardId: string,
+    rating: Difficulty
+  ) => Promise<RatingOutcomePayload | null>;
   onGoToManage: () => void;
 }
 
-function formatIntervalMinutes(mins: number): string {
-  if (mins < 60) return `${mins} min`;
-  if (mins < 1440) return `${Math.round(mins / 60)} hr`;
-  const days = Math.round(mins / 1440);
-  return days === 1 ? "1 day" : `${days} days`;
-}
-
-function previewNextInterval(card: Flashcard, rating: Difficulty): string {
-  const prevState = card.state ?? (card.repetitions > 0 ? "review" : "new");
-  const ease = card.easeFactor || 2.5;
-  const prev = card.intervalMinutes || 0;
-  const reps = card.repetitions || 0;
-
-  if (rating === "hard") return "1 min • re-queue";
-  if (rating === "medium") {
-    if (prevState === "new" || reps === 0) return "10 min";
-    if (prevState === "learning") return "1 day";
-    const mins = Math.min(
-      60 * 24 * 60,
-      Math.max(60 * 24, Math.round(prev * Math.max(1.2, ease * 0.8)))
-    );
-    return formatIntervalMinutes(mins);
+/**
+ * Unbiased Fisher-Yates shuffle so flashcards always appear in random order.
+ */
+function shuffleArray<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
   }
-  if (prevState === "new" || reps === 0) return "3 days";
-  if (prevState === "learning") return "2 days";
-  const mins = Math.min(
-    60 * 24 * 90,
-    Math.max(60 * 24 * 2, Math.round(prev * ease))
-  );
-  return formatIntervalMinutes(mins);
+  return copy;
 }
 
 export default function StudyDeck({
   subjects,
   cards,
+  archivedCount,
   onRateCard,
   onGoToManage,
 }: StudyDeckProps) {
@@ -65,15 +65,16 @@ export default function StudyDeck({
   const [queueIds, setQueueIds] = useState<string[]>([]);
   const [revealed, setRevealed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [archiveNotice, setArchiveNotice] = useState<string | null>(null);
   const [sessionStats, setSessionStats] = useState({
     reviewed: 0,
     hard: 0,
     medium: 0,
     easy: 0,
+    archived: 0,
   });
 
-  // Keep a ref to latest cards so rating a card does NOT trigger queue rebuild
-  // and wipe out in-session re-queueing for Hard/Medium cards.
+  // Keep a ref to latest cards so rating a card does NOT rebuild or reshuffle the remaining queue.
   const cardsRef = useRef<Flashcard[]>(cards);
   cardsRef.current = cards;
 
@@ -101,32 +102,26 @@ export default function StudyDeck({
       ? [...scoped]
       : scoped.filter((c) => new Date(c.dueAt).getTime() <= now);
 
-    // Priority: Hard/Lapsed learning cards -> Medium -> New -> Overdue Review
-    candidates.sort((a, b) => {
-      const priorityScore = (c: Flashcard) => {
-        if (c.lastRating === "hard") return 0 - (c.lapses ?? 0) * 0.1;
-        if (c.lastRating === "medium") return 1;
-        if ((c.state ?? "new") === "new" || c.repetitions === 0) return 2;
-        return 3;
-      };
-      const diff = priorityScore(a) - priorityScore(b);
-      if (diff !== 0) return diff;
-      return new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime();
-    });
-
-    // Deduplicate IDs safely
-    const uniqueIds = Array.from(new Set(candidates.map((c) => c.id)));
+    const randomized = shuffleArray(candidates);
+    const uniqueIds = Array.from(new Set(randomized.map((c) => c.id)));
     setQueueIds(uniqueIds);
     setRevealed(false);
   }, []);
 
-  // Only rebuild when subject filter or practiceAllMode changes (or initial cards load)
-  const cardsCount = cards.length;
+  // Build randomized queue when subject filter, mode, or initial data load changes.
+  const hasCards = cards.length > 0;
   useEffect(() => {
     buildQueue(selectedSubjectId, practiceAllMode);
-  }, [selectedSubjectId, practiceAllMode, cardsCount === 0, buildQueue]);
+  }, [selectedSubjectId, practiceAllMode, hasCards, buildQueue]);
 
-  const activeCard = queueIds.length > 0 ? cardMap.get(queueIds[0]) ?? null : null;
+  // Filter out any IDs removed from main JSON (e.g. archived after 50 Easy clicks or deleted).
+  const activeQueueIds = useMemo(
+    () => queueIds.filter((id) => cardMap.has(id)),
+    [queueIds, cardMap]
+  );
+
+  const activeCard =
+    activeQueueIds.length > 0 ? cardMap.get(activeQueueIds[0]) ?? null : null;
   const activeSubject = activeCard
     ? subjectMap.get(activeCard.subjectId)
     : undefined;
@@ -150,36 +145,40 @@ export default function StudyDeck({
     return { totalDue, counts };
   }, [cards]);
 
+  const handleReshuffleRemaining = () => {
+    if (activeQueueIds.length <= 1) return;
+    setQueueIds(shuffleArray(activeQueueIds));
+    setRevealed(false);
+  };
+
   const handleRate = useCallback(
     async (rating: Difficulty) => {
       if (!activeCard || submitting) return;
       setSubmitting(true);
-      await onRateCard(activeCard.id, rating);
 
-      setSessionStats((prev) => ({
-        reviewed: prev.reviewed + 1,
-        hard: prev.hard + (rating === "hard" ? 1 : 0),
-        medium: prev.medium + (rating === "medium" ? 1 : 0),
-        easy: prev.easy + (rating === "easy" ? 1 : 0),
-      }));
+      const ratedCard = activeCard;
+      const result = await onRateCard(ratedCard.id, rating);
 
-      setQueueIds((prev) => {
-        const rest = prev.slice(1);
-        if (rating === "hard") {
-          const insertAt = Math.min(2, rest.length);
-          const next = [...rest];
-          next.splice(insertAt, 0, activeCard.id);
-          return next;
+      if (result) {
+        setSessionStats((prev) => ({
+          reviewed: prev.reviewed + 1,
+          hard: prev.hard + (rating === "hard" ? 1 : 0),
+          medium: prev.medium + (rating === "medium" ? 1 : 0),
+          easy: prev.easy + (rating === "easy" ? 1 : 0),
+          archived: prev.archived + (result.archived ? 1 : 0),
+        }));
+
+        if (result.archived) {
+          setArchiveNotice(
+            `Mastered! "${ratedCard.front}" reached ${EASY_ARCHIVE_THRESHOLD} Easy clicks, was removed from flashcards.json, and saved to flashcards-backup.json.`
+          );
         }
-        if (rating === "medium" && rest.length >= 3) {
-          const next = [...rest];
-          next.splice(Math.min(5, next.length), 0, activeCard.id);
-          return next;
-        }
-        return rest;
-      });
 
-      setRevealed(false);
+        // Advance cleanly to the next random remaining card — never re-queue Hard/Medium cards in this round.
+        setQueueIds((prev) => prev.filter((id) => id !== ratedCard.id));
+        setRevealed(false);
+      }
+
       setSubmitting(false);
     },
     [activeCard, submitting, onRateCard]
@@ -213,6 +212,13 @@ export default function StudyDeck({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeCard, revealed, handleRate]);
 
+  const currentEasyCount = activeCard?.easyCount ?? 0;
+  const easyProgressPct = Math.min(
+    100,
+    Math.round((currentEasyCount / EASY_ARCHIVE_THRESHOLD) * 100)
+  );
+  const nextEasyCount = currentEasyCount + 1;
+
   return (
     <div className="space-y-6">
       {/* Subject Filter Strip */}
@@ -233,7 +239,7 @@ export default function StudyDeck({
             <Layers className="w-3.5 h-3.5" />
             <span>All Subjects</span>
             <span className="px-1.5 py-0.5 rounded-md bg-zinc-800 text-[11px] text-zinc-300">
-              {dueCountBySubject.totalDue} due
+              {dueCountBySubject.totalDue} left
             </span>
           </button>
 
@@ -268,7 +274,7 @@ export default function StudyDeck({
         </div>
 
         {/* Session Counters */}
-        <div className="flex items-center gap-3 text-xs text-zinc-400 bg-zinc-900/70 border border-zinc-800 rounded-xl px-3.5 py-2">
+        <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-400 bg-zinc-900/70 border border-zinc-800 rounded-xl px-3.5 py-2">
           <span className="flex items-center gap-1.5 text-zinc-200 font-medium">
             <Flame className="w-3.5 h-3.5 text-amber-400" />
             {sessionStats.reviewed} reviewed
@@ -277,8 +283,40 @@ export default function StudyDeck({
           <span className="text-rose-400">{sessionStats.hard} Hard</span>
           <span className="text-amber-400">{sessionStats.medium} Med</span>
           <span className="text-emerald-400">{sessionStats.easy} Easy</span>
+          {archivedCount > 0 && (
+            <>
+              <span className="text-zinc-700">|</span>
+              <button
+                type="button"
+                onClick={onGoToManage}
+                className="text-sky-300 hover:text-sky-200 inline-flex items-center gap-1"
+                title="View cards backed up after 50 Easy clicks"
+              >
+                <Archive className="w-3.5 h-3.5" />
+                <span>{archivedCount} backed up</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
+
+      {/* Auto-Backup Notification Banner */}
+      {archiveNotice && (
+        <div className="rounded-2xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Archive className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>{archiveNotice}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setArchiveNotice(null)}
+            className="p-1 rounded-lg hover:bg-emerald-500/20 text-emerald-300"
+            aria-label="Dismiss archive notification"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Study Card Stage */}
       {totalInScope === 0 ? (
@@ -287,11 +325,13 @@ export default function StudyDeck({
             <Brain className="w-6 h-6" />
           </div>
           <h2 className="text-xl font-semibold text-zinc-100">
-            No flashcards in this subject yet
+            {archivedCount > 0
+              ? "All cards in this deck mastered or no cards left"
+              : "No flashcards in this subject yet"}
           </h2>
           <p className="text-sm text-zinc-400 max-w-md mx-auto">
-            Use Fast Add to quickly type Front &amp; Back flashcards using only
-            your keyboard.
+            Use Fast Add to create new flashcards, or inspect your mastered cards in
+            Manage → Backup JSON.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-3">
             <Link
@@ -307,7 +347,7 @@ export default function StudyDeck({
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-100 font-medium text-sm border border-zinc-700 transition-colors"
             >
               <Plus className="w-4 h-4" />
-              <span>Manage Subjects</span>
+              <span>Manage &amp; Backup</span>
             </button>
           </div>
         </div>
@@ -318,13 +358,16 @@ export default function StudyDeck({
           </div>
           <div className="space-y-2">
             <h2 className="text-2xl font-semibold text-zinc-100">
-              All due cards completed!
+              Today&apos;s practice is complete!
             </h2>
-            <p className="text-sm text-zinc-400 max-w-md mx-auto">
-              Cards marked <span className="text-rose-400">Hard</span> or{" "}
-              <span className="text-amber-400">Medium</span> return sooner,
-              while <span className="text-emerald-400">Easy</span> cards are
-              scheduled days ahead.
+            <p className="text-sm text-zinc-400 max-w-lg mx-auto">
+              All remaining flashcards for today have been reviewed in random order.
+              Cards marked <span className="text-rose-400">Hard</span> won&apos;t repeat
+              again today, and any card clicked{" "}
+              <span className="text-emerald-400">
+                Easy {EASY_ARCHIVE_THRESHOLD} times
+              </span>{" "}
+              automatically moves to your backup JSON.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
@@ -337,7 +380,7 @@ export default function StudyDeck({
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-sm transition-colors"
             >
               <RotateCcw className="w-4 h-4" />
-              <span>Practice All Cards Again ({totalInScope})</span>
+              <span>Start Another Random Round ({totalInScope})</span>
             </button>
             <Link
               href="/add"
@@ -353,7 +396,7 @@ export default function StudyDeck({
           <div className="rounded-3xl border border-zinc-800 bg-zinc-900/80 shadow-2xl overflow-hidden">
             {/* Top Metadata Bar */}
             <div className="px-6 py-4 border-b border-zinc-800/80 flex flex-wrap items-center justify-between gap-3 bg-zinc-950/40">
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
                 {activeSubject && (
                   <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-lg bg-zinc-800/90 text-zinc-200 border border-zinc-700/70">
                     <span
@@ -363,6 +406,7 @@ export default function StudyDeck({
                     {activeSubject.name}
                   </span>
                 )}
+
                 {activeCard.lastRating ? (
                   <span
                     className={`text-[11px] font-medium px-2.5 py-1 rounded-lg border capitalize ${
@@ -380,11 +424,39 @@ export default function StudyDeck({
                     New Card
                   </span>
                 )}
+
+                <span
+                  className="text-[11px] font-medium px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-300"
+                  title="Card moves automatically to flashcards-backup.json after 50 Easy clicks"
+                >
+                  Easy: {currentEasyCount} / {EASY_ARCHIVE_THRESHOLD}
+                </span>
               </div>
 
-              <span className="text-xs text-zinc-400 font-mono">
-                {queueIds.length} remaining in queue
-              </span>
+              <div className="flex items-center gap-2.5">
+                {activeQueueIds.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={handleReshuffleRemaining}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-800/80 hover:bg-zinc-700 text-[11px] text-zinc-300 transition-colors"
+                    title="Reshuffle remaining cards randomly"
+                  >
+                    <Shuffle className="w-3 h-3 text-emerald-400" />
+                    <span>Shuffle</span>
+                  </button>
+                )}
+                <span className="text-xs text-zinc-400 font-mono">
+                  {activeQueueIds.length} remaining
+                </span>
+              </div>
+            </div>
+
+            {/* Thin Easy Mastery Progress Bar */}
+            <div className="h-1 w-full bg-zinc-800/80">
+              <div
+                className="h-full bg-emerald-500 transition-all duration-300"
+                style={{ width: `${easyProgressPct}%` }}
+              />
             </div>
 
             {/* Front (Question) */}
@@ -428,7 +500,7 @@ export default function StudyDeck({
               ) : (
                 <div className="space-y-3">
                   <p className="text-center text-xs text-zinc-400">
-                    How well did you recall this?
+                    How well did you recall this? (Next card will load randomly)
                   </p>
                   <div className="grid grid-cols-3 gap-3">
                     <button
@@ -441,7 +513,7 @@ export default function StudyDeck({
                         Hard <span className="text-xs opacity-60">[1]</span>
                       </span>
                       <span className="text-[11px] text-rose-300/80">
-                        {previewNextInterval(activeCard, "hard")}
+                        Won&apos;t repeat today
                       </span>
                     </button>
 
@@ -455,7 +527,7 @@ export default function StudyDeck({
                         Medium <span className="text-xs opacity-60">[2]</span>
                       </span>
                       <span className="text-[11px] text-amber-300/80">
-                        {previewNextInterval(activeCard, "medium")}
+                        Next random card
                       </span>
                     </button>
 
@@ -469,7 +541,9 @@ export default function StudyDeck({
                         Easy <span className="text-xs opacity-60">[3]</span>
                       </span>
                       <span className="text-[11px] text-emerald-300/80">
-                        {previewNextInterval(activeCard, "easy")}
+                        {nextEasyCount >= EASY_ARCHIVE_THRESHOLD
+                          ? `${EASY_ARCHIVE_THRESHOLD}/${EASY_ARCHIVE_THRESHOLD} • Move to Backup!`
+                          : `${nextEasyCount} / ${EASY_ARCHIVE_THRESHOLD} for backup`}
                       </span>
                     </button>
                   </div>
